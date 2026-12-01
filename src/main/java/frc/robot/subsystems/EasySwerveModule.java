@@ -4,13 +4,14 @@
 
 package frc.robot.subsystems;
 
-import edu.wpi.first.math.geometry.Rotation2d;
-import edu.wpi.first.math.kinematics.SwerveModulePosition;
-import edu.wpi.first.math.kinematics.SwerveModuleState;
+import org.wpilib.hardware.bus.CANPort;
+import org.wpilib.math.geometry.Rotation2d;
+import org.wpilib.math.kinematics.SwerveModulePosition;
+import org.wpilib.math.kinematics.SwerveModuleVelocity;
 
 import com.revrobotics.spark.SparkClosedLoopController;
 import com.revrobotics.spark.SparkMax;
-import com.revrobotics.spark.SparkBase.ControlType;
+import com.revrobotics.spark.SparkLowLevel.ControlType;
 import com.revrobotics.spark.SparkLowLevel.MotorType;
 import com.revrobotics.spark.config.SparkMaxConfig;
 import com.revrobotics.AbsoluteEncoder;
@@ -19,6 +20,7 @@ import com.revrobotics.PersistMode;
 import com.revrobotics.ResetMode;
 
 import frc.robot.Configs;
+import frc.robot.Constants.ModuleConstants;
 
 public class EasySwerveModule {
   private final SparkMax m_drivingSpark;
@@ -31,7 +33,7 @@ public class EasySwerveModule {
   private final SparkClosedLoopController m_turningClosedLoopController;
 
   private double m_chassisAngularOffset = 0;
-  private SwerveModuleState m_desiredState = new SwerveModuleState(0.0, new Rotation2d());
+  private SwerveModuleVelocity m_desiredVelocity = new SwerveModuleVelocity(0.0, new Rotation2d());
 
   /**
    * Constructs an EasySwerveModule and configures the driving and turning motor,
@@ -39,10 +41,10 @@ public class EasySwerveModule {
    * EasySwerve Module built with NEOs, SPARK MAXs, and a Through Bore
    * Encoder V2.
    */
-  public EasySwerveModule(int drivingCANId, int turningCANId, double chassisAngularOffset,
+  public EasySwerveModule(CANPort busCANId, int drivingCANId, int turningCANId, double chassisAngularOffset,
       boolean drivingMotorOnBottom, boolean turningMotorOnBottom) {
-    m_drivingSpark = new SparkMax(drivingCANId, MotorType.kBrushless);
-    m_turningSpark = new SparkMax(turningCANId, MotorType.kBrushless);
+    m_drivingSpark = new SparkMax(busCANId, drivingCANId, MotorType.kBrushless);
+    m_turningSpark = new SparkMax(busCANId, turningCANId, MotorType.kBrushless);
 
     m_drivingEncoder = m_drivingSpark.getEncoder();
     m_turningEncoder = m_turningSpark.getAbsoluteEncoder();
@@ -62,20 +64,28 @@ public class EasySwerveModule {
     m_turningSpark.configure(turningConfig, ResetMode.kResetSafeParameters, PersistMode.kPersistParameters);
 
     m_chassisAngularOffset = chassisAngularOffset;
-    m_desiredState.angle = new Rotation2d(m_turningEncoder.getPosition());
+    m_desiredVelocity.angle = Rotation2d.fromRadians(getTurningAngle());
     m_drivingEncoder.setPosition(0);
   }
 
   /**
-   * Returns the current state of the module.
-   *
-   * @return The current state of the module.
+   * Returns the turning encoder angle in radians, without the chassis offset.
    */
-  public SwerveModuleState getState() {
+  private double getTurningAngle() {
+    return m_turningEncoder.getPosition().get() * ModuleConstants.kTurningEncoderPositionFactor;
+  }
+
+  /**
+   * Returns the current velocity of the module.
+   *
+   * @return The current velocity of the module.
+   */
+  public SwerveModuleVelocity getVelocity() {
     // Apply chassis angular offset to the encoder position to get the position
     // relative to the chassis.
-    return new SwerveModuleState(m_drivingEncoder.getVelocity(),
-        new Rotation2d(m_turningEncoder.getPosition() - m_chassisAngularOffset));
+    return new SwerveModuleVelocity(
+        m_drivingEncoder.getVelocity().get() * ModuleConstants.kDrivingEncoderVelocityFactor,
+        Rotation2d.fromRadians(getTurningAngle() - m_chassisAngularOffset));
   }
 
   /**
@@ -87,29 +97,38 @@ public class EasySwerveModule {
     // Apply chassis angular offset to the encoder position to get the position
     // relative to the chassis.
     return new SwerveModulePosition(
-        m_drivingEncoder.getPosition(),
-        new Rotation2d(m_turningEncoder.getPosition() - m_chassisAngularOffset));
+        m_drivingEncoder.getPosition().get() * ModuleConstants.kDrivingEncoderPositionFactor,
+        Rotation2d.fromRadians(getTurningAngle() - m_chassisAngularOffset));
   }
 
   /**
-   * Sets the desired state for the module.
+   * Sets the desired velocity for the module.
    *
-   * @param desiredState Desired state with speed and angle.
+   * @param desiredVelocity Desired velocity with velocity and angle.
    */
-  public void setDesiredState(SwerveModuleState desiredState) {
-    // Apply chassis angular offset to the desired state.
-    SwerveModuleState correctedDesiredState = new SwerveModuleState();
-    correctedDesiredState.speedMetersPerSecond = desiredState.speedMetersPerSecond;
-    correctedDesiredState.angle = desiredState.angle.plus(Rotation2d.fromRadians(m_chassisAngularOffset));
+  public void setDesiredVelocity(SwerveModuleVelocity desiredVelocity) {
+    // Apply chassis angular offset to the desired velocity.
+    SwerveModuleVelocity correctedDesiredVelocity = new SwerveModuleVelocity(
+        desiredVelocity.velocity,
+        desiredVelocity.angle.plus(Rotation2d.fromRadians(m_chassisAngularOffset)));
 
-    // Optimize the reference state to avoid spinning further than 90 degrees.
-    correctedDesiredState.optimize(new Rotation2d(m_turningEncoder.getPosition()));
+    Rotation2d encoderRotation = Rotation2d.fromRadians(getTurningAngle());
 
-    // Command driving and turning SPARKS towards their respective setpoints.
-    m_drivingClosedLoopController.setSetpoint(correctedDesiredState.speedMetersPerSecond, ControlType.kVelocity);
-    m_turningClosedLoopController.setSetpoint(correctedDesiredState.angle.getRadians(), ControlType.kPosition);
+    // Optimize the desired velocity to avoid spinning further than 90 degrees, then scale velocity
+    // by cosine of angle error. This scales down movement perpendicular to the desired direction of
+    // travel that can occur when modules change directions. This results in smoother driving.
+    SwerveModuleVelocity velocity =
+        correctedDesiredVelocity.optimize(encoderRotation).cosineScale(encoderRotation);
 
-    m_desiredState = desiredState;
+    // Command driving and turning SPARKS towards their respective setpoints. The SPARK closed
+    // loop runs in native units (RPM and rotations).
+    m_drivingClosedLoopController.setSetpoint(
+        velocity.velocity / ModuleConstants.kDrivingEncoderVelocityFactor, ControlType.kVelocity);
+    m_turningClosedLoopController.setSetpoint(
+        velocity.angle.getRadians() / ModuleConstants.kTurningEncoderPositionFactor,
+        ControlType.kPosition);
+
+    m_desiredVelocity = desiredVelocity;
   }
 
   /** Zeroes all the SwerveModule encoders. */
